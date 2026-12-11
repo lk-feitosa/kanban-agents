@@ -180,25 +180,61 @@ def porta_em_uso(porta):
         return s.connect_ex(("127.0.0.1", porta)) == 0
 
 
-def achar_porta_inteligente(porta_base):
-    """Retorna porta_base se livre; se ocupada pelo próprio Kanban, reutiliza; senão avança."""
-    p = porta_base
-    for tentativa in range(30):
-        porta_teste = p + tentativa
-        if not porta_em_uso(porta_teste):
-            return porta_teste
-        # Se estiver em uso, verifica se já é o Kanban
+def _caminhos_iguais(a, b):
+    if not a or not b:
+        return False
+    try:
+        pa = str(Path(a).resolve())
+        pb = str(Path(b).resolve())
+        return pa.lower() == pb.lower() if sys.platform == "win32" else pa == pb
+    except Exception:
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def consultar_health_kanban(porta):
+    try:
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{porta}/health")
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("servico") == "kanban-agents":
+                    return data
+    except Exception:
+        pass
+    return None
+
+
+def achar_porta_inteligente(porta_base, projeto_dir):
+    """Reutiliza a porta apenas se já for Kanban DESTE projeto; caso contrário avança para próxima porta livre."""
+    portas_cand = []
+    ports_file = projeto_dir / ".maestri" / "ports.json"
+    if ports_file.exists():
         try:
-            import urllib.request
-            req = urllib.request.Request(f"http://127.0.0.1:{porta_teste}/health")
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("servico") == "kanban-agents":
-                        return porta_teste
+            salvo = json.loads(ports_file.read_text(encoding="utf-8", errors="ignore"))
+            p_salva = int((salvo.get("kanban") or {}).get("porta") or salvo.get("kanban_porta") or 0)
+            if p_salva:
+                portas_cand.append(p_salva)
         except Exception:
             pass
-    return porta_base + 99
+    for offset in range(40):
+        pc = porta_base + offset
+        if pc not in portas_cand:
+            portas_cand.append(pc)
+
+    # 1. Primeiro verifica se já existe Kanban ativo para ESTE projeto
+    for porta_teste in portas_cand:
+        if porta_em_uso(porta_teste):
+            data = consultar_health_kanban(porta_teste)
+            if data and _caminhos_iguais(data.get("projeto"), projeto_dir):
+                return porta_teste, True
+
+    # 2. Caso contrário, retorna a primeira porta livre (nunca colide com outro projeto ou Painel)
+    for porta_teste in portas_cand:
+        if not porta_em_uso(porta_teste):
+            return porta_teste, False
+
+    return porta_base + 99, False
 
 
 class ServidorTCPExclusivo(socketserver.ThreadingTCPServer):
@@ -338,6 +374,8 @@ def registrar_porta_projeto(projeto_dir, porta):
                 dados_portas = json.loads(ports_file.read_text(encoding="utf-8"))
             except Exception:
                 pass
+        dados_portas["kanban_porta"] = porta
+        dados_portas["kanban_url"] = f"http://localhost:{porta}/"
         dados_portas["kanban"] = {
             "porta": porta,
             "url": f"http://localhost:{porta}",
@@ -486,6 +524,7 @@ def main():
     parser.add_argument("--porta", type=int, default=PORTA_PADRAO, help="Porta HTTP (padrão: 3334)")
     parser.add_argument("--projeto", type=str, default=None, help="Caminho da raiz do projeto")
     parser.add_argument("--sem-portal", action="store_true", help="Não tenta abrir portal no Maestri")
+    parser.add_argument("--ensure", action="store_true", help="Sai se já houver Kanban ativo para este mesmo projeto")
     parser.add_argument(
         "--navegador", "--browser", dest="navegador", action="store_true", help="Abre automaticamente o Kanban no navegador padrão"
     )
@@ -494,8 +533,11 @@ def main():
     projeto = localizar_projeto_ativo(args.projeto)
     ESTADO["projeto_dir"] = projeto
 
-    porta = achar_porta_inteligente(args.porta)
+    porta, ja_ativo = achar_porta_inteligente(args.porta, projeto)
     ESTADO["porta_ativa"] = porta
+    if ja_ativo:
+        print(f"[+] Kanban deste projeto já está ativo em http://localhost:{porta}/ ({projeto})")
+        return
 
     # Garante que o quadro inicial exista
     obter_ou_criar_board(projeto)
