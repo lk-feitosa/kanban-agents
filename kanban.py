@@ -205,18 +205,33 @@ def consultar_health_kanban(porta):
     return None
 
 
+def _arquivo_portas_projeto(projeto_dir):
+    """Usa .maestri/ports.json apenas no Maestri; caso contrario salva em .agents/ports.json."""
+    rt_file = projeto_dir / ".agents" / "runtime.json"
+    em_maestri = bool(os.environ.get("MAESTRI_PIPE")) or (projeto_dir / ".maestri" / "roles").is_dir()
+    if rt_file.is_file() and not os.environ.get("MAESTRI_PIPE"):
+        try:
+            rt = json.loads(rt_file.read_text(encoding="utf-8-sig", errors="ignore"))
+            em_maestri = rt.get("host") == "maestri"
+        except Exception:
+            pass
+    if em_maestri:
+        return projeto_dir / ".maestri" / "ports.json"
+    return projeto_dir / ".agents" / "ports.json"
+
+
 def achar_porta_inteligente(porta_base, projeto_dir):
     """Reutiliza a porta apenas se já for Kanban DESTE projeto; caso contrário avança para próxima porta livre."""
     portas_cand = []
-    ports_file = projeto_dir / ".maestri" / "ports.json"
-    if ports_file.exists():
-        try:
-            salvo = json.loads(ports_file.read_text(encoding="utf-8", errors="ignore"))
-            p_salva = int((salvo.get("kanban") or {}).get("porta") or salvo.get("kanban_porta") or 0)
-            if p_salva:
-                portas_cand.append(p_salva)
-        except Exception:
-            pass
+    for ports_file in (projeto_dir / ".agents" / "ports.json", projeto_dir / ".maestri" / "ports.json"):
+        if ports_file.exists():
+            try:
+                salvo = json.loads(ports_file.read_text(encoding="utf-8", errors="ignore"))
+                p_salva = int((salvo.get("kanban") or {}).get("porta") or salvo.get("kanban_porta") or 0)
+                if p_salva and p_salva not in portas_cand:
+                    portas_cand.append(p_salva)
+            except Exception:
+                pass
     for offset in range(40):
         pc = porta_base + offset
         if pc not in portas_cand:
@@ -363,11 +378,10 @@ class HandlerKanban(http.server.SimpleHTTPRequestHandler):
 
 
 def registrar_porta_projeto(projeto_dir, porta):
-    """Atualiza .maestri/ports.json com a porta do Kanban."""
+    """Atualiza ports.json (.maestri/ no Maestri ou .agents/ fora dele) com a porta do Kanban."""
     try:
-        pasta_maestri = projeto_dir / ".maestri"
-        pasta_maestri.mkdir(parents=True, exist_ok=True)
-        ports_file = pasta_maestri / "ports.json"
+        ports_file = _arquivo_portas_projeto(projeto_dir)
+        ports_file.parent.mkdir(parents=True, exist_ok=True)
         dados_portas = {}
         if ports_file.exists():
             try:
